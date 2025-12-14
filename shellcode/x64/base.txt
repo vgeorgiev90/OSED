@@ -1,0 +1,83 @@
+start:
+  xor r8, r8
+  sub r8, 0ffffffa0h             ; Negative offset to avoid null bytes
+  mov rdi, gs:[r8]               ; RAX = PEB
+  mov rdi, [rdi + 18h]           ; RAX = PEB->Ldr
+  mov rdi, [rdi + 30h]           ; RAX = PEB->Ldr.InInitializationOrderModuleList (which is at offset 0x20 from the start of every LDR_DATA_TABLE_ENTRY)
+  xor rcx ,rcx                   ; 
+  mov dl, 4bh                    ; DL = K
+
+next_module:
+  mov rbx, [rdi + 10h]           ; RBX = InInitOrder[X].base_address
+  mov rsi, [rdi + 40h]           ; RDI = InInitOrder[X].base_dll_name
+  mov rdi, [rdi]                 ; RSI = InInitOrder[X].Flink (next)
+  cmp [rsi + 12*2], cx           ; Check if the 12th char is null terminator (kernel32.dll = 12 chars)
+  jne next_module                ; if not check next module
+  cmp [rsi], dl                  ; Check if the first char is K
+  jne next_module                ; If not move to next
+
+find_sc_func:                    ; Small routine to find and save the address of find_func to stack without introducing nullbytes
+  jmp find_sc_func_bnc
+
+find_sc_func_ret:
+  pop rsi                        ; POP the return address (find_func) from the stack
+  mov r15, rsi                   ; Save find_func address for later usage
+  jmp resolve_symbols_kernel32   ; Resolve needed symbols from kernel32.dll
+
+find_sc_func_bnc:
+  call find_sc_func_ret          ; 
+
+find_func:
+  mov eax, [rbx + 3ch]           ; RAX = e_lfanew
+  mov edi, [rbx + rax + 88h]     ; EDI = RVA of Export Directory
+  add rdi, rbx                   ; RDI = VMA of Export Directory
+  mov ecx, [rdi + 18h]           ; ECX = NumberOfNames
+  mov eax, [rdi + 20h]           ; EAX = RVA of AddressOfNames
+  add rax, rbx                   ; RAX = VMA of AddressOfNames
+  mov rbp, rax                   ; Save the above address for later usage
+
+find_func_loop:
+  jecxz find_func_end            ; If ECX = 0 then we have iterated over the whole list
+  dec ecx                        ; Decrement the counter
+  mov esi, [rbp + rcx * 4]       ; Get the RVA of the symbol name
+  add rsi, rbx                   ; Get the VMA of the symbol name
+
+  xor rax, rax                   ; RAX = 0
+  cdq                            ; RDX = 0
+  cld                            ; Clear direction register
+
+compute_hash:
+  lodsb                          ; Load the next byte from RSI to AL
+  test al, al                    ; Test for null terminator
+  jz compute_hash_end            ; Jump to end if we match null
+  ror edx, 0dh                   ; Rotate RDX 13 bites to the right
+  add rdx, rax                   ; Add the new byte to the accumolator
+  jmp compute_hash               ; next itteration
+
+compute_hash_end:                ; Just an empty routine to mark end of hashing
+
+find_func_compare:
+  cmp rdx, [rsp + 8h]            ; Compare the hashed API with the one we supplied
+  jnz find_func_loop             ; If there is no match, move to the next API
+  mov edx, [rdi + 24h]           ; RVA of AddressOfNameOrdinals
+  add rdx, rbx                   ; VMA of AddressOfNameOrdinals
+  mov cx, [rdx + 2 * rcx]        ; Get the function ordinal
+  mov edx, [rdi + 1ch]           ; RVA of AddressOfFunctions
+  add rdx, rbx                   ; VMA of AddressOfFunctions
+  mov eax, [rdx + 4 * rcx]       ; RVA of the searched API
+  add rax, rbx                   ; VMA of the searched API
+
+find_func_end:
+  ret
+
+resolve_symbols_kernel32:
+  push 73e2d87eh                 ; Push ExitProcess
+  call qword ptr r15             ; Call find_func
+
+exit_process:
+  sub rsp, 28h                   ; Make some "shadow space" 40 bytes
+  xor rcx, rcx
+  xor rdx, rdx
+  dec rdx
+  call rax 
+  add rsp, 28h                   ; Clean up 

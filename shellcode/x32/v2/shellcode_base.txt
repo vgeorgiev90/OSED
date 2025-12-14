@@ -1,0 +1,194 @@
+; Find the base address of kernel32.dll by traversing to PEB->LDR->InMemoryOrderModuleList and itterating over
+
+; PEB_LDR_DATA structure and offsets
+; 0x00  Reserved1
+; 0x08  Reserved2    ; 3 * PVOID (3*4 on x86)
+; 0x14  InMemoryOrderModuleList
+
+; LDR_DATA_TABLE_ENTRY struct and offsets
+; 0x00  InLoadOrderLinks   (LIST_ENTRY: Flink/Blink)
+; 0x08  InMemoryOrderLinks (LIST_ENTRY: Flink/Blink)
+; 0x10  InInitializationOrderLinks (LIST_ENTRY)
+; 0x18  DllBase
+; 0x1C  EntryPoint
+; 0x20  SizeOfImage
+; 0x24  FullDllName (UNICODE_STRING)
+
+
+; Step 1: Find the base address of kernel32.dll
+; Summary of steps:
+; 1. Add 0x30 offset to ECX so we can read PEB's location from TEB (fs:[0x30])
+; 2. Load the address of PEB
+; 3. Get to the LDR member at offset 0xC from PEB's base
+; 4. Get to the InMemoryOrderModuleList inside LDR which is at 0x14 from LDR and store it in ESI, this gives us pointer to the first module (the program itself)
+; 5. Load the value from ESI in EAX, this should give us a pointer to the second module, typically ntdll.dll
+; 6. Exchange ESI and EAX so ESI can point to the next entry
+; 7. Load the value from ESI in EAX, this should be the third module, typically kernel32.dll
+; 8. Add the offset 0x10 to EAX so we can get the DllBase of kernel32 and store it in EBX
+
+find_kernerl32:
+  xor ecx, ecx              ; Zero out ECX
+  add ecx, 0x30             ; ECX = 0x00000030
+  mov eax, fs:[ecx]         ; EAX = pPEB
+  mov eax, [eax + 0xc]      ; EAX = pPEB->Ldr
+  mov esi, [eax + 0x14]     ; ESI = pPEB->Ldr.InMemoryOrderModuleList.Flink - Module1  
+  lodsd                     ; EAX = pPEB->Ldr.InMemoryOrderModuleList.Flink - Module2
+  xchg eax, esi             ; ESI = EAX 
+  lodsd                     ; EAX = pPEB->Ldr.InMemoryOrderModuleList.Flink - Module3 (kernel32.dll)
+  mov ebx, [eax + 0x10]     ; EBX = kernel32.dll's base
+
+; At this moment we have the following:
+; EBX = Kernel32.dll's base address
+
+
+; Step 2: Find the export table of kernel32.dll
+; Summary of steps:
+; 1. e_lfanew is at offset 0x3c from the DOS header start (kernel32's base)
+; 2. Calculate the VA of the PE headers start
+; 3. The export table is at offset 0x78 from the PE headers start
+; 4. Calculate the VA of the Export Table
+; 5. The AddressOfNames table is at offset 0x20 from the export table's start
+; 6. Calculate the VA of the AddressOfNames table
+  mov edx, [ebx + 0x3c]     ; EDX = DOS->e_lfanew - offset to PE headers
+  add edx, ebx              ; EDX = PE headers start
+  mov edx, [edx + 0x78]     ; EDX = Export table offset
+  add edx, ebx              ; EDX = Export table
+  mov esi, [edx + 0x20]     ; ESI = Names table offset
+  add esi, ebx              ; ESI = Names table
+  xor ecx, ecx              ; ECX = 0
+
+; At this point we have:
+; EBX = kernel32.dll's base address
+; ESI = AddressOfNames table base address
+; EDX = ExportDirectory start address
+
+
+; Step 3: Find GetProcAddress function name, by iterating over the Names table and comparing the entry's name 4 bytes at a time
+; Summary of steps:
+; 1. Increment the counter that will be used to track the index of the function we are looking for
+; 2. Get an offset to a name in the Names table
+; 3. Calculate the VA to the exported name's start
+; 4. Compare the value at the calculated VA with the first 4 chars "GetP"
+; 5. if there is no match return to start and check the next entry
+; 6. Compare the value at the calculated VA with the second 4 chars "rocA"
+; 7. if there is no match return to start and check the next entry
+; 8. Compare the value at the calculated VA with the third 4 chars "ddre"
+; 9. if there is no match return to start and check the next entry
+get_function:
+  inc ecx                               ; ECX = 1
+  lodsd                                 ; EAX = offset to the first entry in the Names table
+  add eax, ebx                          ; EAX = VA of the first entry in the Names table
+  cmp dword ptr[eax], 0x50746547        ; GetP  ->  0x50746547 = PteG (little endian)
+  jnz get_function                      ; 
+  cmp dword ptr[eax + 0x4], 0x41636f72  ; rocA  ->  0x41636f72 = Acor
+  jnz get_function                      ; 
+  cmp dword ptr[eax + 0x8], 0x65726464  ; ddre ->  0x65726464 = erdd
+  jnz get_function                      ;
+
+; At this point we have:
+; EBX = kernel32.dll's base address
+; ESI = AddressOfNames table base address
+; ECX = GetProcAddress's index in the Names table
+; EDX = ExportDirectory start address
+
+
+; Step 4: Find GetProcAddress function memory address
+; Summary of steps:
+; 1. Get the offset to the ordinal table address
+; 2. Calculate the VA of the ordinal table
+; 3. In order to get the ordinal for GPA we need to first calculate the offset. each ord is a WORD (2 bytes)
+; 4. Decrement ECX by one as name ordinals start from 0
+; 5. Get the offset to the function addresses table
+; 6. Calculate the VA of the function addresses table
+; 7. Get the offset to the actual address, each address is a DWORD (4 bytes)
+; 8. Calculate the VA of the GetProcAddress
+  mov esi, [edx + 0x24]                 ; ESI = Offset to ordinals table
+  add esi, ebx                          ; ESI = Ordinals table
+  mov cx, [esi + ecx*2]                 ; CX = GPA's ordinal
+  dec ecx                               ; ECX = ECX - 1
+  mov esi, [edx + 0x1c]                 ; ESI = Offset to addresses table
+  add esi, ebx                          ; ESI = Addresses table
+  mov edx, [esi + ecx * 4]              ; EDX = Offset to the searched function's address
+  add edx, ebx                          ; EDX = GetProcAddress
+
+; At this point we have:
+; EDX = GetProcAddress
+; EBX = kernel32.dll's base address
+
+
+; Step 5: Get the address of LoadLibraryA
+; We can use the resolved GetProcAddress to find it
+; Summary of steps:
+; 1. Save kernel32.dll's address to stack
+; 2. Save GetProcAddress's address to stack
+; 3. Push a null dword for separation
+; 4. Push "LoadLibraryA" in reverse order to the stack
+; 5. Push ESP, which will act as the second argument ESP -> "LoadLibraryA\0"
+; 6. Push EBX, which will be the 1st argument
+; 7. Call GetProcAddress(kernel32.dll, "LoadLibraryA")
+  xor ecx, ecx                          ; ECX = 0
+  push ebx                              ; 
+  push edx                              ; 
+  push ecx                              ; 0
+  push 0x41797261                       ; aryA
+  push 0x7262694c                       ; Libr
+  push 0x64616f4c                       ; Load
+  push esp                              ; 2nd arg
+  push ebx                              ; 1st arg
+  call edx                              ; Call GetProcAddress(kernel32.dll, "LoadLibraryA")
+
+; At this point we have:
+; EDX = GetProcAddress
+; EBX = kernel32.dll's base address
+; EAX = LoadLibraryA's base address
+
+
+; Step 6: Resolve the address of ExitProcess and call it (typically last step)
+; Summary of steps:
+; 1. Move the stack pointer above "LoadLibraryA\0", (0x10 = 16), instead of 4 pops, effectively clean the stack
+; 2. Pop GetProcAddress's address from the stack to EDX
+; 3. Pop kernel32.dll's address from the stack to EBX
+; 4. Store "essa" in ECX
+; 5. Push ECX to the stack
+; 6. Remove the final "a" by substracting 0x61 (ascii "a") from [esp + 0x3]
+; 7. Push "Proc"
+; 8. Push "Exit"
+; 9. Push ESP which will be the second argument to the call
+; 10. Push EBX (kernel32.dll base)
+; 11. GetProcAddress(kernel32.dll, "ProcessExit")
+; 12. Zero out ECX and push it, then call EAX (ProcessExit(0))
+  add esp, 0x10                         ; ESP = ESP + 0x10
+  pop edx                               ; 
+  pop ebx                               ; 
+  mov ecx, 0x61737365                   ; 
+  push ecx                              ; 
+  sub dword ptr [esp + 0x3], 0x61       ; 
+  push 0x636f7250                       ; 
+  push 0x74697845                       ; 
+  push esp                              ; 
+  push ebx                              ; 
+  call edx                              ; GetProcAddress(kernel32.dll, "ProcessExit")
+
+; Call it
+  xor ecx, ecx                          ; ECX = 0
+  push ecx                              ;
+  call eax                              ; ExitProcess(0)
+
+; At this point we have:
+; EDX = GetProcAddress's base address
+; EBX = kernel32.dll's base address
+; EAX = LoadLibraryA's base address
+
+
+
+; Step 6: Load user32.dll 
+;  add esp, 0xc                          ; Move the stack pointer above "LoadLibraryA" (0xc = 12) instead of 3 pops
+;  pop ecx                               ; Pop the NULL byte, ECX = 0
+;  push eax                              ; Save the LoadLibraryA's address to the stack
+;  push ecx                              ; Push zeroes, not needed actually, maybe for stack alignment and safety
+;  mov cx, 0x6c6c                        ; ll
+;  push ecx                              ; push "ll\0\0"
+;  push 0x642e3233                       ; push 32.d
+;  push 0x72657375                       ; push "user"
+;  push esp                              ; start of user32.dll on the stack
+;  call eax                              ; LoadLibraryA("user32.dll")

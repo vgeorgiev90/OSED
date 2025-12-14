@@ -1,0 +1,10 @@
+### Simple table for arithmetic
+
+| Operation     |                         Meaning (signed) |                                                                   Example (before → instr → after) | Common encodings (x86)                                                                              |
+| ------------- | ---------------------------------------: | -------------------------------------------------------------------------------------------------: | --------------------------------------------------------------------------------------------------- |
+| `add reg, +N` |      Add positive N → increases register |                                                  `eax = 0x1000` → `add eax, 0x74` → `eax = 0x1074` | `81 C0 74 00 00 00` (add eax, imm32)                                                                |
+| `add reg, -N` |                Add negative → subtract N | `esp = 0x0012FF00` → `add esp, 0xFFFFFF8C` (0xFFFFFF8C == -0x74) → `esp = 0x0012FE8C` (alloc 0x74) | `83 C4 8C` (add esp, imm8 = -116) or `81 C4 8C FF FF FF` (imm32)                                    |
+| `sub reg, +N` | Subtract positive N → decreases register |                             `esp = 0x0012FF00` → `sub esp, 0x74` → `esp = 0x0012FE8C` (alloc 0x74) | `83 EC 74` (sub esp, imm8=+116) or `81 EC 74 00 00 00`                                              |
+| `sub reg, -N` |           Subtract negative → **adds** N | `eax = 0x0d2ee304`, `ecx = 0xFFFFFF8C` (-0x74) → `sub eax, ecx` → `eax = 0x0d2ee378` (eax += 0x74) | `83 E8 8C` (sub eax, imm8 if immediate) — *or* `sub eax, ecx` when ecx is a register (no immediate) |
+| `not reg`     |   Operation that can be usefull in getting positive offsets   |  `ecx = 0xfffffe97 ; not ecx` -> `ecx = 0x00000168`   | `F7 D1`  |
+| `neg reg`     |  Flip the sign of a reg | `ecx = 0x00000001 ; neg ecx` -> `ecx = 0xffffffff` |  `F7 D9`  |
